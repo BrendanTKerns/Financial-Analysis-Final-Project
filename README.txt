@@ -66,4 +66,3 @@ ROLES
 Brendan prepares price/return data and codes and analyzes Part 1.
 Chi prepares factor data and codes and analyzes Part 2.
 Brendan writes Part 3 code. Both interpret its results and agree on allocation.
-See AI_USE_LOG.txt for the recorded development assistance.

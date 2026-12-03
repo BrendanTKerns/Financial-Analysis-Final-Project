@@ -1,0 +1,21 @@
+{
+  "source": "Yahoo Finance adjusted closes from part3_prices_nov.json",
+  "start": "2016-01-01",
+  "end_exclusive": "2026-12-01",
+  "months": 131,
+  "split": [
+    [
+      "2016-01-31",
+      "2021-05-31"
+    ],
+    [
+      "2021-06-30",
+      "2026-11-30"
+    ]
+  ],
+  "annual_risk_free_rate": 0.0,
+  "draws": 500,
+  "seed": 493,
+  "largest_holding": "MSFT",
+  "bootstrap_weight_sd_pp": 13.7519719479308
+}

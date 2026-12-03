@@ -33,3 +33,9 @@ Start with `HOW_TO_READ_RESULTS.txt` in the new run folder. It explains the stat
 The November 24 reference results in the repository's original `results/` folder used the earlier fixed data snapshot. The current standalone run saves its outputs in the dated folder described above.
 
 Brendan codes and analyzes Part 1. Chi codes and analyzes Part 2. Brendan codes Part 3, and both partners interpret its results and agree on the allocation.
+
+## Part 3 portfolio optimization
+
+Run `python scripts/04_P3_portfolio.py` from the repository root for the original sample, or add `--update` to include November 2026. The script fetches adjusted prices for all five stocks, estimates a long-only frontier, and tests the maximum-Sharpe allocation across two time periods and 500 bootstrap samples.
+
+[Open the Part 3 script](scripts/04_P3_portfolio.py) or [read the portfolio comparison, candidate allocation and November update](results/part3/Analysis.md).

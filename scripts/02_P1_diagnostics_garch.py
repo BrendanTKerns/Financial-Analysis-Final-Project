@@ -1,205 +1,177 @@
-"""
-BUS 493 Part 1 - Risk and volatility, standalone version.
+"""BUS 493 Part 1: Risk and volatility.
 
-Install packages once in the Python environment you use to run this file:
-    python -m pip install yfinance numpy pandas scipy statsmodels arch matplotlib
-
-Then run this file in Spyder, VS Code, or a terminal:
+Run this file in your Python editor or from the repository root:
     python scripts/02_P1_diagnostics_garch.py
 
-The script downloads adjusted prices directly from Yahoo Finance.
-It needs internet access. It reads no local data files and requires no CSVs.
-Each run saves text tables, JSON data/results, and PNG figures in a dated
-Part1_results folder beside this file.
+Install the required packages once:
+    python -m pip install yfinance pandas numpy scipy matplotlib statsmodels arch
 
-The main assignment cutoff is November 1, 2026 (exclusive).
-For the November update, change END to "2026-12-01".
+A run fetches adjusted daily prices, prints the results, and saves the tables
+and figures beside the script for Part1_Walkthrough.ipynb.
 """
-from pathlib import Path
-import importlib.metadata
-import json
-import warnings
-import time
 from datetime import datetime, timezone
-import yfinance as yf
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
+from importlib.metadata import version
+import json
+from pathlib import Path
+import time
+import warnings
 
+import matplotlib
+matplotlib.use("Agg")  # Save the figures on desktop and headless Python installations.
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import yfinance as yf
 from arch import arch_model
-from statsmodels.tsa.stattools import adfuller, kpss, acf
 from statsmodels.stats.diagnostic import acorr_ljungbox
+from statsmodels.tsa.stattools import acf, adfuller, kpss
 
-TRADING_DAYS = 252
+try:
+    from fda_utils import get_prices, TRADING_DAYS
+    PRICE_SOURCE = "Yahoo Finance adjusted Close via fda_utils.get_prices"
+except ModuleNotFoundError as error:
+    if error.name != "fda_utils":
+        raise
 
-STOCKS = {
-    "MSFT": "Information Technology",
-    "JPM": "Financials",
-    "XOM": "Energy",
-    "COST": "Consumer Staples",
-    "JNJ": "Health Care",
-}
-START = "2016-01-01"
-END = "2026-11-01"  # Exclusive: keep the original assignment cutoff by default.
-DOWNLOAD_START = "2015-12-01"  # Prior close for the first January return.
+    # A downloaded copy of this script can run outside the course repository.
+    TRADING_DAYS = 252
+    PRICE_SOURCE = "Yahoo Finance adjusted Close via yfinance"
 
-
-def download_prices():
-    """Download each adjusted Close and verify that the dates agree.
-
-    auto_adjust=True makes Close split/dividend adjusted. Download one ticker
-    at a time, then explicitly handle the MultiIndex returned by yfinance.
-    Retry temporary failures; never silently substitute a different data set.
-    """
-    series = []
-    for ticker in STOCKS:
-        raw = None
-        last_error = "empty response"
-        for attempt in range(3):
-            try:
-                raw = yf.download(ticker, start=DOWNLOAD_START, end=END,
-                                  auto_adjust=True, progress=False, threads=False,
-                                  keepna=True, timeout=30)
-                if raw is not None and not raw.empty:
-                    break
-            except Exception as error:
-                last_error = str(error)
-            if attempt < 2:
-                time.sleep(2 * (attempt + 1))
+    def get_prices(tickers, start, end, price="Close", use_cache=False):
+        raw = yf.download(
+            tickers, start=start, end=end, auto_adjust=True, group_by="column",
+            progress=False, threads=False, keepna=True, timeout=30,
+        )
         if raw is None or raw.empty:
-            raise RuntimeError(f"Yahoo download failed for {ticker}: {last_error}. Check internet access and try again later.")
-        close = raw["Close"]
-        if isinstance(close, pd.DataFrame):
-            close = close[ticker]
-        close = close.rename(ticker)
-        close.index = pd.DatetimeIndex(close.index).tz_localize(None).normalize()
-        if not close.index.is_unique:
-            raise ValueError(f"Duplicate price dates for {ticker}.")
-        close = close.sort_index()
-        if not np.isfinite(close.to_numpy()).all() or (close <= 0).any():
-            raise ValueError(f"Missing or invalid prices returned for {ticker}; inspect the download.")
-        series.append(close)
-        print(f"Downloaded {ticker}: {len(close):,} prices")
-    prices = pd.concat(series, axis=1)
-    if prices.isna().any().any():
-        raise ValueError("Trading dates differ across stocks. Investigate missing prices before fitting models.")
-    prices = prices.loc[(prices.index >= DOWNLOAD_START) & (prices.index < END)]
-    if not (prices.index < START).any():
-        raise ValueError("A December starting close is required for the first January return.")
-    return prices
+            raise ValueError("Yahoo returned no prices. Check your connection.")
+        closes = raw[price]
+        if isinstance(closes, pd.Series) and len(tickers) == 1:
+            closes = closes.to_frame(tickers[0])
+        return closes
 
 
-def plot_stock(ticker, prices, returns, fit, folder):
-    """Show every transformation, first ten ACFs, and changing volatility."""
-    fig, axes = plt.subplots(3, 1, figsize=(10, 7), sharex=True)
-    for axis, values, label in zip(axes, [prices, np.log(prices), returns],
-                                   ["Adjusted price ($)", "Log price", "Log return (%)"]):
-        axis.plot(values.index, values, linewidth=.7)
-        axis.set_ylabel(label)
-        axis.grid(alpha=.2)
-    axes[0].set_title(f"{ticker}: price to log price to log returns")
-    fig.tight_layout()
-    fig.savefig(folder / f"{ticker}_transformations.png", dpi=160)
-    plt.close(fig)
-
-    fig, axes = plt.subplots(1, 2, figsize=(10, 3.5), sharey=True)
-    band = 1.96 / np.sqrt(len(returns))
-    for axis, values, title in zip(axes, [returns, returns**2], ["Returns", "Squared returns"]):
-        axis.bar(range(1, 11), acf(values, nlags=10, fft=True)[1:])
-        axis.axhspan(-band, band, alpha=.15, color="gray")
-        axis.axhline(0, color="black", linewidth=.5)
-        axis.set_xticks(range(1, 11))
-        axis.set_xlabel("Lag in trading days")
-        axis.set_title(title)
-    axes[0].set_ylabel("Autocorrelation")
-    fig.suptitle(f"{ticker}: direction dependence versus volatility clustering")
-    fig.tight_layout()
-    fig.savefig(folder / f"{ticker}_acf.png", dpi=160)
-    plt.close(fig)
-
-    fig, axis = plt.subplots(figsize=(10, 3.5))
-    axis.plot(returns.index, fit.conditional_volatility * np.sqrt(TRADING_DAYS),
-              linewidth=.8, label="Conditional volatility")
-    long_run = risk_metrics(fit, returns)["long_run_annual_vol_pct"]
-    if np.isfinite(long_run):
-        axis.axhline(long_run, color="orange", linestyle="--", label="Model long-run volatility")
-    axis.set_title(f"{ticker}: GARCH volatility")
-    axis.set_ylabel("Annualized volatility (%)")
-    axis.legend()
-    axis.grid(alpha=.2)
-    fig.tight_layout()
-    fig.savefig(folder / f"{ticker}_volatility.png", dpi=160)
-    plt.close(fig)
+# Project settings (same ticker order as Part 2)
+START = "2016-01-01"
+END = "2026-11-01"  # Exclusive. Use "2026-12-01" for the same cutoff as Part 2.
+TICKERS = ["JPM", "MSFT", "XOM", "COST", "JNJ"]
+SECTORS = {
+    "JPM": "Financials", "MSFT": "Information Technology", "XOM": "Energy",
+    "COST": "Consumer Staples", "JNJ": "Health Care",
+}
 
 
-EXPLANATIONS = """HOW TO READ PART 1
-Prices -> log prices -> percentage log returns
-Taking logs changes scale; differencing log prices measures proportional changes.
-Return = 100 * log(today's adjusted price / previous adjusted price).
-December starting prices let us calculate the first January return.
+def main():
+    # Daily stock returns
+    # Start one month early so the first January return has a previous close.
+    download_start = (pd.Timestamp(START) - pd.DateOffset(months=1)).strftime("%Y-%m-%d")
+    run_time = datetime.now(timezone.utc)
+    folder = Path(__file__).resolve().parent / "Part1_results" / run_time.strftime("%Y%m%d_%H%M%S_%f")
+    folder.mkdir(parents=True)
+    yf.set_tz_cache_location(str(folder / "yahoo_cache"))
 
-ADF null: a unit root. A small p-value rejects it.
-KPSS null: stationarity. A small p-value rejects stationarity.
-At 5%, ADF p < .05 plus KPSS p >= .05 supports stationarity.
-The tests also run on price/log-price levels with a trend as a sensitivity check.
-KPSS p-values of .01 and .10 are table bounds, not exact values.
-These tests do not prove stable tails or rule out structural breaks.
+    for attempt in range(3):
+        try:
+            all_prices = get_prices(TICKERS, download_start, END, use_cache=False)
+            break
+        except (OSError, ValueError) as error:
+            if attempt == 2:
+                raise
+            print(f"Price download failed ({error}). Retrying...")
+            time.sleep(2 * (attempt + 1))
+    all_prices = validate_prices(all_prices, TICKERS, START, END)
+    prices = all_prices.loc[START:]
+    returns = (100 * np.log(all_prices / all_prices.shift(1))).loc[prices.index]
+    print(f"Daily percentage log returns: {len(returns):,} dates, "
+          f"{returns.index[0].date()} to {returns.index[-1].date()}")
+    print(returns.head())
 
-ACF at lag k compares observations k trading days apart.
-Squared returns remove the sign and emphasize large moves.
-Positive squared-return ACF indicates clustering of large moves.
-The shaded bands are approximate white-noise reference bands, not joint inference.
-Ljung-Box tests are approximate diagnostics under changing variance and after fitting.
+    # A. Check whether prices, log prices and daily returns are stationary
+    tests = []
+    for ticker in TICKERS:
+        price = prices[ticker]
+        log_price = np.log(price)
+        tests.append(stationarity_row(ticker, "price", price))
+        tests.append(stationarity_row(ticker, "log_price", log_price))
+        tests.append(stationarity_row(ticker, "log_return_pct", returns[ticker]))
+        # Repeat the price tests with a trend as a sensitivity check.
+        tests.append(stationarity_row(ticker, "price", price, regression="ct"))
+        tests.append(stationarity_row(ticker, "log_price", log_price, regression="ct"))
 
-GARCH mean: r[t] = mu + epsilon[t]
-GARCH variance: h[t] = omega + alpha*epsilon[t-1]^2 + beta*h[t-1]
-mu is average percentage daily log return.
-omega is the daily variance baseline in percent squared.
-alpha controls the response to yesterday's squared surprise.
-beta carries yesterday's conditional variance forward.
-Robust SEs describe parameter uncertainty. P-values test a zero coefficient.
+    stationarity = pd.DataFrame(tests)
+    print("\nA. Stationarity tests at the 5% level")
+    print(stationarity[["ticker", "series", "regression", "adf_p", "kpss_p_bound",
+                        "kpss_p", "decision_5pct"]].to_string(index=False))
 
-Persistence = alpha + beta
-Half-life = log(.5)/log(persistence), in trading days
-Long-run daily variance = omega/(1-persistence), in percent squared
-Long-run annual volatility = sqrt(long-run daily variance*252), in percent
-Sample annual volatility = sample SD(daily percentage returns)*sqrt(252)
-Finite long-run variance requires persistence below one.
-Near one, half-life and long-run variance are especially uncertain.
+    # B. Compare the first ten autocorrelations for returns and squared returns
+    correlations = []
+    average_squared_acf = {}
+    for ticker in TICKERS:
+        daily = returns[ticker]
+        for label, series in {"returns": daily, "squared_returns": daily ** 2}.items():
+            coefficients = acf(series, nlags=10, fft=True)[1:]  # Skip lag zero.
+            for lag, coefficient in enumerate(coefficients, start=1):
+                correlations.append({"ticker": ticker, "series": label, "lag": lag,
+                                     "acf": coefficient, "reference_band": 1.96 / np.sqrt(len(daily))})
+            if label == "squared_returns":
+                average_squared_acf[ticker] = coefficients.mean()
 
-Standardized residual = surprise / fitted daily volatility.
-Autocorrelated squared standardized residuals indicate remaining volatility dependence.
-Capping the lowest/highest 1% of returns is only a sensitivity exercise.
-The main model uses all returns, including genuine large shocks.
+    acf_results = pd.DataFrame(correlations)
+    print("\nB. Autocorrelations at lags 1 to 10")
+    print(acf_results.pivot(index=["ticker", "series"], columns="lag", values="acf")
+          .reindex(TICKERS, level="ticker").round(3).to_string())
 
-Compare stocks using volatility levels, squared-return ACF, and shock half-lives.
-One company per sector does not establish sector-wide risk rankings.
-Exact portfolio weights also require covariance and expected-return work in Part 3.
-The fit is retrospective, not an out-of-sample trading test.
+    # C. Fit a constant-mean GARCH(1,1) for each stock
+    garch_models = {}
+    for ticker in TICKERS:
+        model = fit_garch(returns[ticker])
+        garch_models[ticker] = model
+        print(f"\nGARCH(1,1) results for {ticker}")
+        print(model.summary())
 
-Files
-*_model.txt: complete GARCH estimates and robust inference
-stationarity.txt, acf.txt, garch_parameters.txt: full numerical tables
-risk_summary.txt: cross-stock risk comparison
-winsorized_sensitivity.txt: original versus capped-return sensitivity
-ljung_box.txt: raw and standardized-residual dependence diagnostics
-downloaded_prices.json, download_info.json: this run's inputs and metadata
-PNG figures: transformations, side-by-side ACFs, and GARCH volatility for each stock
-JSON tables: machine-readable versions; they are outputs, not required inputs.
+    # D. Compare annual volatility, persistence and shock half-life
+    risk_by_ticker = {}
+    parameters, diagnostics, sensitivities = [], [], []
+    for ticker in TICKERS:
+        daily = returns[ticker]
+        model = garch_models[ticker]
+        metrics = risk_metrics(model, daily)
+        metrics.update(fit_details(model, daily), ticker=ticker,
+                       mean_squared_acf_1_10=average_squared_acf[ticker])
+        risk_by_ticker[ticker] = metrics
 
-References
-https://ranaroussi.github.io/yfinance/reference/api/yfinance.download.html
-https://www.statsmodels.org/stable/generated/statsmodels.tsa.stattools.adfuller.html
-https://www.statsmodels.org/stable/generated/statsmodels.tsa.stattools.kpss.html
-https://arch.readthedocs.io/en/stable/univariate/univariate_volatility_modeling.html
-"""
+        parameters.extend(parameter_rows(ticker, model))
+        diagnostics.extend(dependence_rows(ticker, daily, model.std_resid))
+        # Refit after capping extreme returns to see how much they affect risk.
+        low, high = daily.quantile([0.01, 0.99])
+        capped = daily.clip(low, high)
+        sensitivities.append({"ticker": ticker, "capped_days": int((daily != capped).sum()),
+                              "lower_cap_pct": low, "upper_cap_pct": high,
+                              **risk_metrics(fit_garch(capped), capped)})
+        save_stock_results(ticker, daily, model, folder)
+        plot_stock(ticker, prices[ticker], daily, model, metrics, folder)
+
+    risk_summary = pd.DataFrame(risk_by_ticker.values())
+    comparison = risk_summary.set_index("ticker")[[
+        "sample_annual_vol_pct", "long_run_annual_vol_pct", "persistence",
+        "half_life_days", "mean_squared_acf_1_10",
+    ]].rename(columns={"sample_annual_vol_pct": "Sample vol (%)",
+                       "long_run_annual_vol_pct": "GARCH vol (%)",
+                       "persistence": "Persistence", "half_life_days": "Half-life (days)",
+                       "mean_squared_acf_1_10": "Avg squared-return ACF"})
+    print("\nPart 1 risk comparison")
+    print(comparison.round(4).to_string())
+
+    # Save the same tables and figures used by the project walkthrough.
+    tables = {"stationarity": stationarity, "acf": acf_results,
+              "garch_parameters": pd.DataFrame(parameters), "risk_summary": risk_summary,
+              "winsorized_sensitivity": pd.DataFrame(sensitivities),
+              "ljung_box": pd.DataFrame(diagnostics)}
+    save_run(folder, run_time, all_prices, tables)
+    print(f"\nSaved tables and figures in:\n{folder}")
+    return garch_models, comparison
 
 
-
-
-
+# Calculations used in the sections above
 def stationarity_row(ticker, label, values, regression="c"):
     """Opposite nulls: ADF has a unit root; KPSS is stationary.
 
@@ -220,7 +192,12 @@ def stationarity_row(ticker, label, values, regression="c"):
         bound = ">="
     stationary = adf[1] < .05 and kp[1] >= .05
     nonstationary = adf[1] >= .05 and kp[1] < .05
-    decision = "supports stationarity" if stationary else "supports nonstationarity" if nonstationary else "mixed evidence"
+    if stationary:
+        decision = "supports stationarity"
+    elif nonstationary:
+        decision = "supports nonstationarity"
+    else:
+        decision = "mixed evidence"
     row = dict(ticker=ticker, series=label, regression=regression, n=len(values),
                adf_stat=adf[0], adf_p=adf[1], adf_lags=adf[2], adf_nobs=adf[3],
                kpss_stat=kp[0], kpss_p_bound=bound, kpss_p=kp[1], kpss_lags=kp[2],
@@ -260,101 +237,170 @@ def risk_metrics(fit, values):
     }
 
 
-def main():
-    run_time = datetime.now(timezone.utc)
-    RESULTS = Path(__file__).resolve().parent / "Part1_results" / run_time.strftime("%Y%m%d_%H%M%S")
-    RESULTS.mkdir(parents=True, exist_ok=True)
-    yf.set_tz_cache_location(str(RESULTS / "yahoo_cache"))
-    print("STOCKS AND SECTORS")
-    print(pd.Series(STOCKS, name="Sector").rename_axis("Ticker").to_string())
-    print(f"\nDownloading prices directly from Yahoo Finance. Main cutoff: {END}")
-    all_prices = download_prices()
-    prices = all_prices.loc[all_prices.index >= START]
-    # Compute returns first, then trim, to keep the first January return.
-    returns = (100 * np.log(all_prices / all_prices.shift(1))).loc[prices.index]
-    if returns.isna().any().any() or len(prices) < 100:
-        raise ValueError("Insufficient complete prices or missing starting close.")
-    print(f"{len(prices):,} daily observations, {prices.index[0].date()} through {prices.index[-1].date()}")
-    all_prices.to_json(RESULTS / "downloaded_prices.json", orient="table", date_format="iso", indent=2)
-    metadata = {"downloaded_utc": run_time.isoformat(), "start": START, "end_exclusive": END,
-                "source": "Yahoo Finance via yfinance, auto_adjust=True", "sectors": STOCKS,
-                "return_formula": "100 * log(P[t] / P[t-1])", "annualization_days": TRADING_DAYS}
-    (RESULTS / "download_info.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
-    tests, correlations, parameters, summaries, sensitivities, diagnostics = [], [], [], [], [], []
-    for ticker in prices:
-        values = returns[ticker]
-        transformations = {"price": prices[ticker], "log_price": np.log(prices[ticker]), "log_return_pct": values}
-        for label, transformed in transformations.items():
-            tests.append(stationarity_row(ticker, label, transformed))
-        # A trend specification checks whether rejecting level stationarity
-        # simply reflects a deterministic trend in the price/log-price series.
-        for label in ["price", "log_price"]:
-            tests.append(stationarity_row(ticker, label, transformations[label], regression="ct"))
-        for label, transformed in {"returns": values, "squared_returns": values ** 2}.items():
-            coefficients = acf(transformed, nlags=10, fft=True)
-            for lag in range(1, 11):
-                correlations.append(dict(ticker=ticker, series=label, lag=lag,
-                                         acf=coefficients[lag], reference_band=1.96 / np.sqrt(len(values))))
-        fit = fit_garch(values)
-        for param in fit.params.index:
-            parameters.append(dict(ticker=ticker, parameter=param, estimate=fit.params[param],
-                                   robust_se=fit.std_err[param], p_value=fit.pvalues[param],
-                                   ci_low=fit.conf_int().loc[param, "lower"],
-                                   ci_high=fit.conf_int().loc[param, "upper"]))
-        metrics = risk_metrics(fit, values)
-        covariance = fit.param_cov.loc[["alpha[1]", "beta[1]"], ["alpha[1]", "beta[1]"]]
-        metrics["persistence_se"] = np.sqrt(covariance.to_numpy().sum())
-        metrics["persistence_ci_high"] = metrics["persistence"] + 1.96 * metrics["persistence_se"]
-        metrics["persistence_ci_low"] = metrics["persistence"] - 1.96 * metrics["persistence_se"]
-        metrics.update(ticker=ticker, n=len(values), convergence_flag=int(fit.convergence_flag),
-                       loglikelihood=fit.loglikelihood, max_abs_return_pct=values.abs().max(),
-                       extreme_date=str(values.abs().idxmax().date()))
-        # These Ljung-Box p-values are descriptive. Standard white-noise
-        # inference for raw returns is imperfect under heteroskedasticity.
-        for label, transformed in {"returns": values, "squared_returns": values ** 2,
-                                   "standardized_residuals": fit.std_resid,
-                                   "squared_standardized_residuals": fit.std_resid ** 2}.items():
-            lb = acorr_ljungbox(transformed, lags=[10], return_df=True).iloc[0]
-            diagnostics.append(dict(ticker=ticker, series=label, lag=10,
-                                    lb_stat=lb["lb_stat"], lb_pvalue=lb["lb_pvalue"]))
-        metrics["mean_squared_acf_1_10"] = np.mean(acf(values ** 2, nlags=10, fft=True)[1:])
-        # Only a sensitivity exercise: cap the lowest/highest 1% and refit.
-        # The main estimate always uses the complete unmodified return series.
-        low, high = values.quantile([.01, .99])
-        capped = values.clip(lower=low, upper=high)
-        capfit = fit_garch(capped)
-        sensitivities.append(dict(ticker=ticker, capped_days=int((values != capped).sum()),
-                                  lower_cap_pct=low, upper_cap_pct=high,
-                                  **risk_metrics(capfit, capped)))
-        summaries.append(metrics)
-        pd.DataFrame({"return_pct": values, "conditional_vol_pct": fit.conditional_volatility,
-                      "standardized_residual": fit.std_resid}).to_json(RESULTS / f"{ticker}_fitted_series.json", orient="table", date_format="iso", indent=2)
-        (RESULTS / f"{ticker}_model.txt").write_text(str(fit.summary()), encoding="utf-8")
-        print(f"\n{ticker} GARCH(1,1)")
-        print(fit.summary())
-        print({k: round(float(metrics[k]), 4) for k in ["persistence", "half_life_days", "sample_annual_vol_pct", "long_run_annual_vol_pct"]})
-        plot_stock(ticker, prices[ticker], values, fit, RESULTS)
-    for name, rows in [("stationarity", tests), ("acf", correlations), ("garch_parameters", parameters),
-                       ("risk_summary", summaries), ("winsorized_sensitivity", sensitivities), ("ljung_box", diagnostics)]:
-        frame = pd.DataFrame(rows)
-        frame.to_json(RESULTS / (name + ".json"), orient="records", indent=2, double_precision=15)
-        (RESULTS / (name + ".txt")).write_text(frame.to_string(index=False), encoding="utf-8")
-    versions = {}
-    for package in ["numpy", "pandas", "scipy", "statsmodels", "arch", "matplotlib", "yfinance"]:
-        try:
-            versions[package] = importlib.metadata.version(package)
-        except importlib.metadata.PackageNotFoundError:
-            versions[package] = "not installed (optional for this analysis script)"
-    (RESULTS / "package_versions.json").write_text(json.dumps(versions, indent=2), encoding="utf-8")
-    risk = pd.DataFrame(summaries).set_index("ticker")
-    print("\nRISK COMPARISON")
-    print(risk[["sample_annual_vol_pct", "persistence", "half_life_days", "long_run_annual_vol_pct"]].round(3).to_string())
-    print("\nSTATIONARITY CHECKS (ADF rejects a unit root when p < 0.05; KPSS rejects stationarity when p < 0.05)")
-    print(pd.DataFrame(tests)[["ticker", "series", "regression", "adf_p", "kpss_p_bound", "kpss_p", "decision_5pct"]].to_string(index=False))
-    (RESULTS / "HOW_TO_READ_RESULTS.txt").write_text(EXPLANATIONS, encoding="utf-8")
-    print(f"\nCompleted. Results and PNG graphs are saved in:\n{RESULTS}")
+def fit_details(model, daily):
+    terms = ["alpha[1]", "beta[1]"]
+    persistence = model.params[terms].sum()
+    # The uncertainty in alpha + beta also includes their covariance.
+    se = np.sqrt(model.param_cov.loc[terms, terms].to_numpy().sum())
+    return {"persistence_se": se, "persistence_ci_high": persistence + 1.96 * se,
+            "persistence_ci_low": persistence - 1.96 * se, "n": len(daily),
+            "convergence_flag": int(model.convergence_flag), "loglikelihood": model.loglikelihood,
+            "max_abs_return_pct": daily.abs().max(), "extreme_date": str(daily.abs().idxmax().date())}
+
+
+def parameter_rows(ticker, model):
+    intervals = model.conf_int()
+    return [{"ticker": ticker, "parameter": name, "estimate": estimate,
+             "robust_se": model.std_err[name], "p_value": model.pvalues[name],
+             "ci_low": intervals.loc[name, "lower"], "ci_high": intervals.loc[name, "upper"]}
+            for name, estimate in model.params.items()]
+
+
+def dependence_rows(ticker, daily, standardized):
+    rows = []
+    for label, series in {"returns": daily, "squared_returns": daily ** 2,
+                          "standardized_residuals": standardized,
+                          "squared_standardized_residuals": standardized ** 2}.items():
+        test = acorr_ljungbox(series, lags=[10], return_df=True).iloc[0]
+        rows.append({"ticker": ticker, "series": label, "lag": 10,
+                     "lb_stat": test["lb_stat"], "lb_pvalue": test["lb_pvalue"]})
+    return rows
+
+
+# Data, figures and walkthrough files
+def validate_prices(prices, tickers, start, end):
+    """Check that all five stocks share valid prices over the project window."""
+    if not isinstance(prices, pd.DataFrame) or prices.empty:
+        raise ValueError("The download did not contain daily prices.")
+    if not prices.columns.is_unique or not set(tickers).issubset(prices.columns):
+        raise ValueError(f"Expected one adjusted price column per ticker: {tickers}")
+
+    prices = prices.loc[:, tickers].copy()
+    prices.index = pd.DatetimeIndex(prices.index).tz_localize(None).normalize()
+    prices = prices.sort_index()
+    if prices.index.hasnans or not prices.index.is_unique:
+        raise ValueError("The download contains missing or duplicate trading dates.")
+    prices = prices.loc[prices.index < end]
+    if not np.isfinite(prices.to_numpy(dtype=float)).all() or (prices <= 0).any().any():
+        raise ValueError("A ticker has missing or invalid prices. Check the download.")
+
+    before = prices.index[prices.index < start]
+    sample = prices.index[prices.index >= start]
+    if before.empty or len(sample) < 100:
+        raise ValueError("Need a prior close and at least 100 daily prices per stock.")
+    if pd.Timestamp(start) - before[-1] > pd.Timedelta(days=7):
+        raise ValueError("The prior close is too old to calculate the first daily return.")
+    if pd.Timestamp(start) == pd.Timestamp("2016-01-01"):
+        if (before[-1], sample[0]) != (pd.Timestamp("2015-12-31"), pd.Timestamp("2016-01-04")):
+            raise ValueError("The project sample needs the December 31 close and January 4 return.")
+
+    # Last U.S. trading sessions before the two assignment cutoffs.
+    project_end_dates = {
+        pd.Timestamp("2026-11-01"): pd.Timestamp("2026-10-30"),
+        pd.Timestamp("2026-12-01"): pd.Timestamp("2026-11-30"),
+    }
+    cutoff = pd.Timestamp(end)
+    if cutoff in project_end_dates and sample[-1] != project_end_dates[cutoff]:
+        raise ValueError(f"Expected prices through {project_end_dates[cutoff].date()}, got {sample[-1].date()}.")
+    if cutoff - sample[-1] > pd.Timedelta(days=7):
+        raise ValueError(f"The last price ({sample[-1].date()}) falls well before the cutoff ({end}).")
+    return prices
+
+
+def plot_stock(ticker, prices, returns, fit, metrics, folder):
+    """Show every transformation, first ten ACFs, and changing volatility."""
+    fig, axes = plt.subplots(3, 1, figsize=(10, 7), sharex=True)
+    for axis, values, label in zip(axes, [prices, np.log(prices), returns],
+                                   ["Adjusted price ($)", "Log price", "Log return (%)"]):
+        axis.plot(values.index, values, linewidth=.7)
+        axis.set_ylabel(label)
+        axis.grid(alpha=.2)
+    axes[0].set_title(f"{ticker}: price to log price to log returns")
+    fig.tight_layout()
+    fig.savefig(folder / f"{ticker}_transformations.png", dpi=160)
+    plt.close(fig)
+
+    fig, axes = plt.subplots(1, 2, figsize=(10, 3.5), sharey=True)
+    band = 1.96 / np.sqrt(len(returns))
+    for axis, values, title in zip(axes, [returns, returns**2], ["Returns", "Squared returns"]):
+        axis.bar(range(1, 11), acf(values, nlags=10, fft=True)[1:])
+        axis.axhspan(-band, band, alpha=.15, color="gray")
+        axis.axhline(0, color="black", linewidth=.5)
+        axis.set_xticks(range(1, 11))
+        axis.set_xlabel("Lag in trading days")
+        axis.set_title(title)
+    axes[0].set_ylabel("Autocorrelation")
+    fig.suptitle(f"{ticker}: direction dependence versus volatility clustering")
+    fig.tight_layout()
+    fig.savefig(folder / f"{ticker}_acf.png", dpi=160)
+    plt.close(fig)
+
+    fig, axis = plt.subplots(figsize=(10, 3.5))
+    axis.plot(returns.index, fit.conditional_volatility * np.sqrt(TRADING_DAYS),
+              linewidth=.8, label="Conditional volatility")
+    long_run = metrics["long_run_annual_vol_pct"]
+    if np.isfinite(long_run):
+        axis.axhline(long_run, color="orange", linestyle="--", label="Model long-run volatility")
+    axis.set_title(f"{ticker}: GARCH volatility")
+    axis.set_ylabel("Annualized volatility (%)")
+    axis.legend()
+    axis.grid(alpha=.2)
+    fig.tight_layout()
+    fig.savefig(folder / f"{ticker}_volatility.png", dpi=160)
+    plt.close(fig)
+
+
+def save_stock_results(ticker, daily, model, folder):
+    fitted = pd.DataFrame({"return_pct": daily, "conditional_vol_pct": model.conditional_volatility,
+                           "standardized_residual": model.std_resid})
+    fitted.to_json(folder / f"{ticker}_fitted_series.json", orient="table", date_format="iso", indent=2)
+    (folder / f"{ticker}_model.txt").write_text(str(model.summary()), encoding="utf-8")
+
+
+def save_run(folder, run_time, prices, tables):
+    prices.to_json(folder / "downloaded_prices.json", orient="table", date_format="iso", indent=2)
+    info = {"downloaded_utc": run_time.isoformat(), "start": START, "end_exclusive": END,
+            "source": PRICE_SOURCE, "sectors": SECTORS, "return_formula": "100 * log(P[t] / P[t-1])",
+            "annualization_days": TRADING_DAYS}
+    (folder / "download_info.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
+    for name, table in tables.items():
+        table.to_json(folder / f"{name}.json", orient="records", indent=2, double_precision=15)
+        (folder / f"{name}.txt").write_text(table.to_string(index=False), encoding="utf-8")
+
+    packages = ["numpy", "pandas", "scipy", "statsmodels", "arch", "matplotlib", "yfinance"]
+    versions = {package: version(package) for package in packages}
+    (folder / "package_versions.json").write_text(json.dumps(versions, indent=2), encoding="utf-8")
+    (folder / "HOW_TO_READ_RESULTS.txt").write_text(EXPLANATIONS, encoding="utf-8")
+
+
+EXPLANATIONS = """HOW TO READ PART 1
+Daily returns use 100 * log(current adjusted close / previous adjusted close).
+The December price buffer supplies the starting close for the first January return.
+
+A. Stationarity: ADF tests for a unit root. KPSS tests for stationarity.
+At 5%, ADF p < .05 and KPSS p >= .05 support stationarity. A KPSS p of .01
+or .10 is a table bound. The trend checks apply to prices and log prices.
+
+B. Autocorrelation: lag k compares observations k trading days apart.
+Squared returns measure the size of moves regardless of their direction.
+Positive squared-return ACFs indicate clustering. The bands are approximate.
+
+C. GARCH: mu is the daily mean, omega the variance intercept, alpha the
+response to yesterday's squared shock, and beta the carryover of variance.
+Standard errors are robust. P-values test individual coefficients against zero.
+
+D. Risk comparison: persistence = alpha + beta. For 0 < persistence < 1,
+half-life = log(.5) / log(persistence) trading days and long-run daily variance
+= omega / (1 - persistence) in percent squared. Multiply daily volatility by
+sqrt(252) for the annual scale. Near one, persistence makes both estimates sensitive.
+The half-life describes a variance shock. It does not measure price recovery.
+
+The lag-10 Ljung-Box checks describe dependence before and after fitting.
+Capping returns at their 1st/99th percentiles tests sensitivity to large moves.
+Use risk_summary to compare individual stocks, then incorporate expected returns
+and covariances in the portfolio decision.
+"""
 
 
 if __name__ == "__main__":
-    main()
-
+    garch_models, comparison = main()
